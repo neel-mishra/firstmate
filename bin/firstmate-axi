@@ -1,0 +1,1224 @@
+#!/usr/bin/env bash
+# firstmate-axi - read-only, AXI-standard agent CLI for Firstmate fleet and tasks.
+#
+# Usage:
+#   firstmate-axi                       content-first home view
+#   firstmate-axi home                  same as no-args home view
+#   firstmate-axi fleet [flags]         list live direct reports and secondmates
+#   firstmate-axi tasks [flags]         list backlog tasks
+#   firstmate-axi task <id> [--full]    inspect one task in detail
+#   firstmate-axi --help | -h           top-level help
+#   firstmate-axi --version | -v | -V   print bare version and exit 0
+#
+# Output contract:
+#   - TOON on stdout (built internally as JSON and converted at the boundary).
+#   - Structured errors on stdout with exit codes: 0 success, 1 runtime error,
+#     2 usage/validation error.
+#   - Read-only and cwd-independent against this Firstmate home (FM_HOME /
+#     FM_ROOT_OVERRIDE / sibling bin/ resolution).
+#   - Delegates fleet and backlog reads to canonical bin/fm-fleet-snapshot.sh
+#     instead of reimplementing status or backlog parsing.
+set -u
+
+VERSION="0.1.0"
+
+# --- Fast path: bare single-argument version / top-level help ---------------
+if [ "$#" -eq 1 ]; then
+  case "$1" in
+    -v|-V|--version)
+      printf '%s\n' "$VERSION"
+      exit 0
+      ;;
+    -h|--help)
+      cat <<'EOF'
+usage: firstmate-axi [command] [args] [flags]
+commands[4]:
+  (none)=home, home, fleet, tasks, task
+flags[2]:
+  --help (-h), --version (-v, -V)
+examples:
+  firstmate-axi
+  firstmate-axi fleet --fields harness,backend,pr_url
+  firstmate-axi tasks --state queued --repo firstmate
+  firstmate-axi task ship-1 --full
+EOF
+      exit 0
+      ;;
+  esac
+fi
+
+# --- Pure-bash TOON helpers for validation and pre-dependency errors --------
+# Matches the TOON quoting rules used at the JSON->TOON output boundary.
+toon_quote() {  # <string>
+  local s=$1 needs_quote=0 escaped
+  if [ -z "$s" ]; then
+    printf '""'
+    return 0
+  fi
+  case "$s" in
+    true|false|null) needs_quote=1 ;;
+    -*|[[:space:]]*|*[[:space:]]) needs_quote=1 ;;
+    *[:\"\\\[\]\{\},]*) needs_quote=1 ;;
+    *$'\n'*|*$'\r'*|*$'\t'*) needs_quote=1 ;;
+  esac
+  if [ "$needs_quote" -eq 0 ]; then
+    if printf '%s' "$s" | LC_ALL=C grep -Eq '^-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$'; then
+      needs_quote=1
+    fi
+  fi
+  if [ "$needs_quote" -eq 0 ]; then
+    printf '%s' "$s"
+    return 0
+  fi
+  escaped=${s//\\/\\\\}
+  escaped=${escaped//\"/\\\"}
+  escaped=${escaped//$'\n'/\\n}
+  escaped=${escaped//$'\r'/\\r}
+  escaped=${escaped//$'\t'/\\t}
+  printf '"%s"' "$escaped"
+}
+
+emit_error() {  # <exit_code> <code> <message> <extra_key> <extra_val> [help_lines...]
+  local exit_code=$1 code=$2 message=$3 extra_key=$4 extra_val=$5
+  shift 5
+  local count=$# item
+  printf 'error: %s\n' "$(toon_quote "$message")"
+  printf 'code: %s\n' "$(toon_quote "$code")"
+  if [ -n "$extra_key" ] && [ -n "$extra_val" ]; then
+    printf '%s: %s\n' "$extra_key" "$(toon_quote "$extra_val")"
+  fi
+  if [ "$count" -eq 1 ]; then
+    printf 'help[1]: %s\n' "$(toon_quote "$1")"
+  elif [ "$count" -gt 1 ]; then
+    printf 'help[%s]:\n' "$count"
+    for item in "$@"; do
+      printf '  - %s\n' "$(toon_quote "$item")"
+    done
+  fi
+  exit "$exit_code"
+}
+
+# --- Per-command help (runs before any dependency call) ---------------------
+help_home() {
+  cat <<'EOF'
+usage: firstmate-axi [home] [--help]
+description: Show executable identity, fleet summary, live fleet preview, and queued task preview
+flags:
+  --help, -h  show this help
+examples:
+  firstmate-axi
+  firstmate-axi home
+EOF
+}
+
+help_fleet() {
+  cat <<'EOF'
+usage: firstmate-axi fleet [flags]
+description: List live direct reports and registered secondmates from the canonical fleet snapshot
+flags:
+  --kind <kind>      filter by kind (e.g. ship, scout, secondmate)
+  --state <state>    filter by current state (e.g. working, done, no_active_work, unknown)
+  --repo <name>      filter by repo or project name
+  --limit <n>        maximum rows to return (default: 50)
+  --fields <a,b,c>   add extra columns (extra: title, harness, mode, backend, endpoint, pr_url, report_path, detail, open_decisions, branch, remote)
+  --help, -h         show this help
+examples:
+  firstmate-axi fleet
+  firstmate-axi fleet --kind secondmate
+  firstmate-axi fleet --state working --fields harness,backend,pr_url
+EOF
+}
+
+help_tasks() {
+  cat <<'EOF'
+usage: firstmate-axi tasks [flags]
+description: List structured backlog tasks from this home
+flags:
+  --state <state>    filter by state (in_flight, queued, done, held)
+  --repo <name>      filter by repo name
+  --limit <n>        maximum rows to return (default: 50)
+  --fields <a,b,c>   add extra columns (extra: kind, priority, blocked_by, hold_kind, hold_reason, hold_until, hold_bucket, since, pr_url, report_path, completion, body_excerpt)
+  --help, -h         show this help
+examples:
+  firstmate-axi tasks
+  firstmate-axi tasks --state queued --repo firstmate
+  firstmate-axi tasks --state held --fields kind,hold_kind,hold_reason --limit 20
+EOF
+}
+
+help_task() {
+  cat <<'EOF'
+usage: firstmate-axi task <id> [--full] [--help]
+description: Show full structured detail for one task or live fleet worker
+flags:
+  --full      show complete multi-line detail without truncation
+  --help, -h  show this help
+examples:
+  firstmate-axi task ship-1
+  firstmate-axi task ship-1 --full
+EOF
+}
+
+# --- Argument parsing & strict validation (fail loud before dependencies) ---
+is_positive_int() {  # <value>
+  case "$1" in
+    ''|0|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+validate_fields_csv() {  # <cmd> <csv> <allowed_space_separated> <valid_display>
+  local cmd=$1 csv=$2 allowed=$3 valid_display=$4
+  local old_ifs=$IFS item trimmed token_count=0
+  IFS=','
+  for item in $csv; do
+    IFS=$old_ifs
+    # Trim leading/trailing spaces
+    trimmed=${item#"${item%%[![:space:]]*}"}
+    trimmed=${trimmed%"${trimmed##*[![:space:]]}"}
+    if [ -z "$trimmed" ]; then
+      emit_error 2 VALIDATION_ERROR \
+        "Empty field name in --fields for \`$cmd\`" \
+        valid_fields "$valid_display" \
+        "Pass comma-separated field names, e.g. \`firstmate-axi $cmd --fields $(printf '%s' "$valid_display" | cut -d',' -f1-2 | tr -d ' ')\`" \
+        "Run \`firstmate-axi $cmd --help\` for field details"
+    fi
+    case " $allowed " in
+      *" $trimmed "*) token_count=$((token_count + 1)) ;;
+      *)
+        emit_error 2 VALIDATION_ERROR \
+          "Unknown field \`$trimmed\` for \`$cmd\`" \
+          valid_fields "$valid_display" \
+          "Run \`firstmate-axi $cmd --help\` for available fields and examples"
+        ;;
+    esac
+    IFS=','
+  done
+  IFS=$old_ifs
+  if [ "$token_count" -eq 0 ]; then
+    emit_error 2 VALIDATION_ERROR \
+      "Missing field names for --fields on \`$cmd\`" \
+      valid_fields "$valid_display" \
+      "Run \`firstmate-axi $cmd --help\` for available fields and examples"
+  fi
+}
+
+CMD="home"
+if [ "$#" -gt 0 ]; then
+  case "$1" in
+    home|fleet|tasks|task)
+      CMD=$1
+      shift
+      ;;
+    -v|-V|--version)
+      shift
+      emit_error 2 VALIDATION_ERROR \
+        "Unexpected argument \`$1\` after --version" \
+        valid_commands "home, fleet, tasks, task" \
+        "Run \`firstmate-axi --version\` with no other arguments" \
+        "Run \`firstmate-axi --help\` for usage"
+      ;;
+    -h|--help)
+      shift
+      emit_error 2 VALIDATION_ERROR \
+        "Unexpected argument \`$1\` after --help" \
+        valid_commands "home, fleet, tasks, task" \
+        "Run \`firstmate-axi --help\` or \`firstmate-axi <command> --help\`"
+      ;;
+    -*)
+      emit_error 2 VALIDATION_ERROR \
+        "Unknown top-level flag \`$1\` (command flags go after the command)" \
+        valid_commands "home, fleet, tasks, task" \
+        "Usage: \`firstmate-axi [home|fleet|tasks|task <id>] [flags]\`" \
+        "Run \`firstmate-axi --help\` for examples"
+      ;;
+    list)
+      emit_error 2 VALIDATION_ERROR \
+        "Unknown command \`list\`; use \`tasks\` instead" \
+        valid_commands "home, fleet, tasks, task" \
+        "Run \`firstmate-axi tasks\` to list backlog tasks" \
+        "Run \`firstmate-axi --help\` for all commands"
+      ;;
+    show|view)
+      emit_error 2 VALIDATION_ERROR \
+        "Unknown command \`$1\`; use \`task <id>\` instead" \
+        valid_commands "home, fleet, tasks, task" \
+        "Run \`firstmate-axi task <id>\` to inspect one task" \
+        "Run \`firstmate-axi --help\` for all commands"
+      ;;
+    status)
+      emit_error 2 VALIDATION_ERROR \
+        "Unknown command \`status\`; use \`fleet\` or \`home\` instead" \
+        valid_commands "home, fleet, tasks, task" \
+        "Run \`firstmate-axi fleet\` for live workers and secondmates" \
+        "Run \`firstmate-axi home\` for the combined fleet and task overview"
+      ;;
+    help)
+      emit_error 2 VALIDATION_ERROR \
+        "Unknown command \`help\`; use \`--help\` instead" \
+        valid_commands "home, fleet, tasks, task" \
+        "Run \`firstmate-axi --help\` or \`firstmate-axi <command> --help\`"
+      ;;
+    *)
+      emit_error 2 VALIDATION_ERROR \
+        "Unknown command \`$1\`" \
+        valid_commands "home, fleet, tasks, task" \
+        "Usage: \`firstmate-axi [home|fleet|tasks|task <id>] [flags]\`" \
+        "Run \`firstmate-axi --help\` for command examples"
+      ;;
+  esac
+fi
+
+# Per-command option state
+OPT_STATE=""
+OPT_REPO=""
+OPT_KIND=""
+OPT_LIMIT=50
+OPT_FIELDS=""
+OPT_FULL=0
+OPT_TASK_ID=""
+
+FLEET_ALLOWED_FIELDS="id kind state repo title harness mode backend endpoint pr_url report_path detail open_decisions branch remote"
+FLEET_VALID_FIELDS_DISPLAY="id, kind, state, repo, title, harness, mode, backend, endpoint, pr_url, report_path, detail, open_decisions, branch, remote"
+TASKS_ALLOWED_FIELDS="id state repo title kind priority blocked_by hold_kind hold_reason hold_until hold_bucket since pr_url report_path completion body_excerpt"
+TASKS_VALID_FIELDS_DISPLAY="id, state, repo, title, kind, priority, blocked_by, hold_kind, hold_reason, hold_until, hold_bucket, since, pr_url, report_path, completion, body_excerpt"
+
+parse_home_args() {
+  local want_help=0 arg
+  while [ "$#" -gt 0 ]; do
+    arg=$1
+    case "$arg" in
+      -h|--help)
+        want_help=1
+        ;;
+      -*)
+        emit_error 2 VALIDATION_ERROR \
+          "Unknown flag \`$arg\` for \`home\`" \
+          valid_flags "--help" \
+          "Usage: \`firstmate-axi [home] [--help]\`" \
+          "Run \`firstmate-axi home --help\` for examples"
+        ;;
+      *)
+        emit_error 2 VALIDATION_ERROR \
+          "Unexpected argument \`$arg\` for \`home\`" \
+          valid_flags "--help" \
+          "Usage: \`firstmate-axi [home] [--help]\`" \
+          "Run \`firstmate-axi home --help\` for examples"
+        ;;
+    esac
+    shift
+  done
+  if [ "$want_help" -eq 1 ]; then
+    help_home
+    exit 0
+  fi
+}
+
+parse_fleet_args() {
+  local want_help=0 arg val
+  local valid_flags="--kind, --state, --repo, --limit, --fields, --help"
+  while [ "$#" -gt 0 ]; do
+    arg=$1
+    case "$arg" in
+      -h|--help)
+        want_help=1
+        shift
+        ;;
+      --kind)
+        if [ "$#" -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+          emit_error 2 VALIDATION_ERROR "Missing value for --kind on \`fleet\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi fleet --kind <ship|scout|secondmate>\`"
+        fi
+        OPT_KIND=$2
+        shift 2
+        ;;
+      --kind=*)
+        val=${arg#--kind=}
+        [ -n "$val" ] || emit_error 2 VALIDATION_ERROR "Empty value for --kind on \`fleet\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi fleet --kind <ship|scout|secondmate>\`"
+        OPT_KIND=$val
+        shift
+        ;;
+      --state)
+        if [ "$#" -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+          emit_error 2 VALIDATION_ERROR "Missing value for --state on \`fleet\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi fleet --state <state>\`"
+        fi
+        OPT_STATE=$2
+        shift 2
+        ;;
+      --state=*)
+        val=${arg#--state=}
+        [ -n "$val" ] || emit_error 2 VALIDATION_ERROR "Empty value for --state on \`fleet\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi fleet --state <state>\`"
+        OPT_STATE=$val
+        shift
+        ;;
+      --status|--status=*)
+        emit_error 2 VALIDATION_ERROR \
+          "Unknown flag \`${arg%%=*}\` for \`fleet\`; use --state instead" \
+          valid_flags "$valid_flags" \
+          "Use \`firstmate-axi fleet --state <state>\`" \
+          "Run \`firstmate-axi fleet --help\` for examples"
+        ;;
+      --repo)
+        if [ "$#" -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+          emit_error 2 VALIDATION_ERROR "Missing value for --repo on \`fleet\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi fleet --repo <name>\`"
+        fi
+        OPT_REPO=$2
+        shift 2
+        ;;
+      --repo=*)
+        val=${arg#--repo=}
+        [ -n "$val" ] || emit_error 2 VALIDATION_ERROR "Empty value for --repo on \`fleet\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi fleet --repo <name>\`"
+        OPT_REPO=$val
+        shift
+        ;;
+      --project|--project=*)
+        emit_error 2 VALIDATION_ERROR \
+          "Unknown flag \`${arg%%=*}\` for \`fleet\`; use --repo instead" \
+          valid_flags "$valid_flags" \
+          "Use \`firstmate-axi fleet --repo <name>\`" \
+          "Run \`firstmate-axi fleet --help\` for examples"
+        ;;
+      --limit)
+        [ "$#" -ge 2 ] || emit_error 2 VALIDATION_ERROR "Missing value for --limit on \`fleet\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi fleet --limit <n>\`"
+        OPT_LIMIT=$2
+        is_positive_int "$OPT_LIMIT" || emit_error 2 VALIDATION_ERROR "--limit must be a positive integer, got \`$OPT_LIMIT\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi fleet --limit 50\`"
+        shift 2
+        ;;
+      --limit=*)
+        val=${arg#--limit=}
+        is_positive_int "$val" || emit_error 2 VALIDATION_ERROR "--limit must be a positive integer, got \`$val\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi fleet --limit 50\`"
+        OPT_LIMIT=$val
+        shift
+        ;;
+      --fields)
+        if [ "$#" -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+          emit_error 2 VALIDATION_ERROR "Missing value for --fields on \`fleet\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi fleet --fields harness,backend\`"
+        fi
+        OPT_FIELDS=$2
+        shift 2
+        ;;
+      --fields=*)
+        val=${arg#--fields=}
+        [ -n "$val" ] || emit_error 2 VALIDATION_ERROR "Empty value for --fields on \`fleet\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi fleet --fields harness,backend\`"
+        OPT_FIELDS=$val
+        shift
+        ;;
+      -*)
+        emit_error 2 VALIDATION_ERROR \
+          "Unknown flag \`$arg\` for \`fleet\`" \
+          valid_flags "$valid_flags" \
+          "Usage: \`firstmate-axi fleet [--kind <kind>] [--state <state>] [--repo <name>] [--limit <n>] [--fields <a,b>]\`" \
+          "Run \`firstmate-axi fleet --help\` for examples"
+        ;;
+      *)
+        emit_error 2 VALIDATION_ERROR \
+          "Unexpected argument \`$arg\` for \`fleet\`" \
+          valid_flags "$valid_flags" \
+          "Usage: \`firstmate-axi fleet [--kind <kind>] [--state <state>] [--repo <name>] [--limit <n>] [--fields <a,b>]\`" \
+          "Run \`firstmate-axi fleet --help\` for examples"
+        ;;
+    esac
+  done
+  if [ "$want_help" -eq 1 ]; then
+    help_fleet
+    exit 0
+  fi
+  if [ -n "$OPT_FIELDS" ]; then
+    validate_fields_csv "fleet" "$OPT_FIELDS" "$FLEET_ALLOWED_FIELDS" "$FLEET_VALID_FIELDS_DISPLAY"
+  fi
+}
+
+parse_tasks_args() {
+  local want_help=0 arg val
+  local valid_flags="--state, --repo, --limit, --fields, --help"
+  while [ "$#" -gt 0 ]; do
+    arg=$1
+    case "$arg" in
+      -h|--help)
+        want_help=1
+        shift
+        ;;
+      --state)
+        if [ "$#" -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+          emit_error 2 VALIDATION_ERROR "Missing value for --state on \`tasks\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi tasks --state <in_flight|queued|done|held>\`"
+        fi
+        OPT_STATE=$2
+        shift 2
+        ;;
+      --state=*)
+        val=${arg#--state=}
+        [ -n "$val" ] || emit_error 2 VALIDATION_ERROR "Empty value for --state on \`tasks\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi tasks --state <in_flight|queued|done|held>\`"
+        OPT_STATE=$val
+        shift
+        ;;
+      --status|--status=*)
+        emit_error 2 VALIDATION_ERROR \
+          "Unknown flag \`${arg%%=*}\` for \`tasks\`; use --state instead" \
+          valid_flags "$valid_flags" \
+          "Use \`firstmate-axi tasks --state <in_flight|queued|done|held>\`" \
+          "Run \`firstmate-axi tasks --help\` for examples"
+        ;;
+      --repo)
+        if [ "$#" -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+          emit_error 2 VALIDATION_ERROR "Missing value for --repo on \`tasks\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi tasks --repo <name>\`"
+        fi
+        OPT_REPO=$2
+        shift 2
+        ;;
+      --repo=*)
+        val=${arg#--repo=}
+        [ -n "$val" ] || emit_error 2 VALIDATION_ERROR "Empty value for --repo on \`tasks\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi tasks --repo <name>\`"
+        OPT_REPO=$val
+        shift
+        ;;
+      --project|--project=*)
+        emit_error 2 VALIDATION_ERROR \
+          "Unknown flag \`${arg%%=*}\` for \`tasks\`; use --repo instead" \
+          valid_flags "$valid_flags" \
+          "Use \`firstmate-axi tasks --repo <name>\`" \
+          "Run \`firstmate-axi tasks --help\` for examples"
+        ;;
+      --limit)
+        [ "$#" -ge 2 ] || emit_error 2 VALIDATION_ERROR "Missing value for --limit on \`tasks\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi tasks --limit <n>\`"
+        OPT_LIMIT=$2
+        is_positive_int "$OPT_LIMIT" || emit_error 2 VALIDATION_ERROR "--limit must be a positive integer, got \`$OPT_LIMIT\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi tasks --limit 50\`"
+        shift 2
+        ;;
+      --limit=*)
+        val=${arg#--limit=}
+        is_positive_int "$val" || emit_error 2 VALIDATION_ERROR "--limit must be a positive integer, got \`$val\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi tasks --limit 50\`"
+        OPT_LIMIT=$val
+        shift
+        ;;
+      --fields)
+        if [ "$#" -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+          emit_error 2 VALIDATION_ERROR "Missing value for --fields on \`tasks\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi tasks --fields kind,blocked_by\`"
+        fi
+        OPT_FIELDS=$2
+        shift 2
+        ;;
+      --fields=*)
+        val=${arg#--fields=}
+        [ -n "$val" ] || emit_error 2 VALIDATION_ERROR "Empty value for --fields on \`tasks\`" valid_flags "$valid_flags" "Usage: \`firstmate-axi tasks --fields kind,blocked_by\`"
+        OPT_FIELDS=$val
+        shift
+        ;;
+      -*)
+        emit_error 2 VALIDATION_ERROR \
+          "Unknown flag \`$arg\` for \`tasks\`" \
+          valid_flags "$valid_flags" \
+          "Usage: \`firstmate-axi tasks [--state <in_flight|queued|done|held>] [--repo <name>] [--limit <n>] [--fields <a,b>]\`" \
+          "Run \`firstmate-axi tasks --help\` for examples"
+        ;;
+      *)
+        emit_error 2 VALIDATION_ERROR \
+          "Unexpected argument \`$arg\` for \`tasks\`" \
+          valid_flags "$valid_flags" \
+          "Usage: \`firstmate-axi tasks [--state <in_flight|queued|done|held>] [--repo <name>] [--limit <n>] [--fields <a,b>]\`" \
+          "Run \`firstmate-axi tasks --help\` for examples"
+        ;;
+    esac
+  done
+  if [ "$want_help" -eq 1 ]; then
+    help_tasks
+    exit 0
+  fi
+  if [ -n "$OPT_STATE" ]; then
+    case "$OPT_STATE" in
+      in_flight|queued|done|held) ;;
+      *)
+        emit_error 2 VALIDATION_ERROR \
+          "Invalid --state \`$OPT_STATE\` for \`tasks\`" \
+          valid_states "in_flight, queued, done, held" \
+          "Usage: \`firstmate-axi tasks --state <in_flight|queued|done|held>\`" \
+          "Run \`firstmate-axi tasks --help\` for examples"
+        ;;
+    esac
+  fi
+  if [ -n "$OPT_FIELDS" ]; then
+    validate_fields_csv "tasks" "$OPT_FIELDS" "$TASKS_ALLOWED_FIELDS" "$TASKS_VALID_FIELDS_DISPLAY"
+  fi
+}
+
+parse_task_args() {
+  local want_help=0 end_opts=0 arg
+  local valid_flags="--full, --help"
+  while [ "$#" -gt 0 ]; do
+    arg=$1
+    if [ "$end_opts" -eq 0 ]; then
+      case "$arg" in
+        --)
+          end_opts=1
+          shift
+          continue
+          ;;
+        -h|--help)
+          want_help=1
+          shift
+          continue
+          ;;
+        --full)
+          OPT_FULL=1
+          shift
+          continue
+          ;;
+        --all)
+          emit_error 2 VALIDATION_ERROR \
+            "Unknown flag \`--all\` for \`task\`; use --full instead" \
+            valid_flags "$valid_flags" \
+            "Use \`firstmate-axi task <id> --full\` to see complete detail" \
+            "Run \`firstmate-axi task --help\` for examples"
+          ;;
+        -*)
+          emit_error 2 VALIDATION_ERROR \
+            "Unknown flag \`$arg\` for \`task\`" \
+            valid_flags "$valid_flags" \
+            "Usage: \`firstmate-axi task <id> [--full]\`" \
+            "Run \`firstmate-axi task --help\` for examples"
+          ;;
+      esac
+    fi
+    if [ -z "$OPT_TASK_ID" ]; then
+      OPT_TASK_ID=$arg
+    else
+      emit_error 2 VALIDATION_ERROR \
+        "Unexpected argument \`$arg\` for \`task\`" \
+        valid_flags "$valid_flags" \
+        "Usage: \`firstmate-axi task <id> [--full]\`" \
+        "Run \`firstmate-axi task --help\` for examples"
+    fi
+    shift
+  done
+  if [ "$want_help" -eq 1 ]; then
+    help_task
+    exit 0
+  fi
+  if [ -z "$OPT_TASK_ID" ]; then
+    emit_error 2 VALIDATION_ERROR \
+      "Missing required argument <id> for \`task\`" \
+      valid_flags "$valid_flags" \
+      "Usage: \`firstmate-axi task <id> [--full]\`" \
+      "Run \`firstmate-axi tasks\` to list task ids"
+  fi
+}
+
+case "$CMD" in
+  home)  parse_home_args "$@" ;;
+  fleet) parse_fleet_args "$@" ;;
+  tasks) parse_tasks_args "$@" ;;
+  task)  parse_task_args "$@" ;;
+esac
+
+# --- Resolve paths (cwd-independent, symlink-safe) --------------------------
+resolve_invoked_path() {
+  local raw=$0 dir base resolved
+  case "$raw" in
+    */*)
+      dir=$(dirname -- "$raw")
+      base=$(basename -- "$raw")
+      if resolved=$(cd "$dir" 2>/dev/null && pwd); then
+        printf '%s/%s' "$resolved" "$base"
+        return 0
+      fi
+      printf '%s' "$raw"
+      ;;
+    *)
+      command -v "$raw" 2>/dev/null || printf '%s' "$raw"
+      ;;
+  esac
+}
+
+resolve_real_script_dir() {
+  local src=${BASH_SOURCE[0]} dir link
+  while [ -L "$src" ]; do
+    dir=$(cd -P "$(dirname -- "$src")" 2>/dev/null && pwd) || break
+    link=$(readlink "$src" 2>/dev/null) || break
+    case "$link" in
+      /*) src=$link ;;
+      *)  src="$dir/$link" ;;
+    esac
+  done
+  cd -P "$(dirname -- "$src")" 2>/dev/null && pwd
+}
+
+collapse_home_tilde() {  # <path>
+  local p=$1 h=${HOME:-}
+  h=${h%/}
+  if [ -n "$h" ] && [ "$h" != "/" ]; then
+    if [ "$p" = "$h" ]; then
+      printf '~'
+      return 0
+    fi
+    case "$p" in
+      "$h"/*)
+        printf '%s/%s' '~' "${p#"$h"/}"
+        return 0
+        ;;
+    esac
+  fi
+  printf '%s' "$p"
+}
+
+INVOKED_BIN=$(collapse_home_tilde "$(resolve_invoked_path)")
+SCRIPT_DIR=$(resolve_real_script_dir) || emit_error 1 RUNTIME_ERROR \
+  "Unable to resolve executable directory" "" "" \
+  "Reinstall or invoke firstmate-axi from a valid firstmate checkout"
+FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)}"
+FM_HOME_RESOLVED="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
+DATA_DIR="${FM_DATA_OVERRIDE:-$FM_HOME_RESOLVED/data}"
+FLEET_SNAPSHOT="$SCRIPT_DIR/fm-fleet-snapshot.sh"
+
+# --- Runtime dependency checks (after flag/help validation) -----------------
+command -v jq >/dev/null 2>&1 || emit_error 1 DEPENDENCY_ERROR \
+  "Required JSON processor is not installed" "" "" \
+  "Install jq and ensure it is available on PATH"
+
+[ -x "$FLEET_SNAPSHOT" ] || emit_error 1 DEPENDENCY_ERROR \
+  "Fleet snapshot provider is missing or not executable" "" "" \
+  "Verify your Firstmate installation includes bin/fm-fleet-snapshot.sh"
+
+# --- Canonical snapshot helpers (never leak raw dependency stderr) ----------
+run_snapshot() {  # <mode-flag: --json | --contribution-input>
+  local mode=$1 out rc=0
+  out=$("$FLEET_SNAPSHOT" "$mode" 2>/dev/null) || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+    emit_error 1 SNAPSHOT_ERROR \
+      "Unable to read Firstmate fleet state for this home" "" "" \
+      "Verify FM_HOME points to a readable Firstmate home and retry"
+  fi
+  printf '%s' "$out"
+}
+
+# --- Output boundary: JSON -> TOON renderer ---------------------------------
+# Single TOON encoder for all data commands:
+#   - nested objects use indented keys with no trailing space
+#   - uniform arrays of scalar-valued objects use tabular form key[N]{cols}:
+#   - scalar arrays use inline key[1]: val for length 1 and - item lines for N>=2
+#   - empty arrays use key[0]:
+#   - strings are quoted strictly per the TOON specification
+render_toon() {
+  jq -r '
+    def q:
+      tostring
+      | if (. == "")
+          or test("^\\s|\\s$")
+          or (. == "true" or . == "false" or . == "null")
+          or test("^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$")
+          or test("[:\"\\\\\\[\\]{},]")
+          or test("[[:cntrl:]]")
+          or test("^-")
+        then "\"" + (gsub("\\\\"; "\\\\") | gsub("\""; "\\\"") | gsub("\n"; "\\n") | gsub("\r"; "\\r") | gsub("\t"; "\\t")) + "\""
+        else . end;
+    def scal:
+      if . == null then "null"
+      elif type == "boolean" then (if . then "true" else "false" end)
+      elif type == "number" then tostring
+      else q end;
+    def is_scalar:
+      (. == null) or (type == "boolean") or (type == "number") or (type == "string");
+    def is_tabular($arr):
+      ($arr | length) > 0
+      and all($arr[]; type == "object")
+      and (($arr[0] | keys_unsorted) as $ks
+           | ($ks | length) > 0
+           and all($arr[]; keys_unsorted == $ks and all(.[]; is_scalar)));
+    def emit($k; $v):
+      if ($v | type) == "object" then
+        "\($k):", ($v | to_entries[] | emit(.key; .value) | "  " + .)
+      elif ($v | type) == "array" then
+        if ($v | length) == 0 then
+          "\($k)[0]:"
+        elif is_tabular($v) then
+          ($v[0] | keys_unsorted) as $ks
+          | ( "\($k)[\($v | length)]{\($ks | map(q) | join(","))}:",
+              ($v[] as $row | "  " + ([ $ks[] as $kk | ($row[$kk] | scal) ] | join(","))) )
+        elif all($v[]; is_scalar) then
+          if ($v | length) == 1 then
+            "\($k)[1]: " + ($v[0] | scal)
+          else
+            "\($k)[\($v | length)]:",
+            ($v[] | "  - " + scal)
+          end
+        else
+          "\($k)[\($v | length)]:",
+          ($v[] | "  - " + (tojson | q))
+        end
+      else
+        "\($k): " + ($v | scal)
+      end;
+    [ to_entries[] | emit(.key; .value) ] | join("\n")
+  '
+}
+
+# --- Command implementations (internal JSON -> TOON boundary) ---------------
+cmd_home() {
+  local snap home_tilde model
+  snap=$(run_snapshot --json)
+  home_tilde=$(collapse_home_tilde "$(printf '%s' "$snap" | jq -r '.fm_home // ""')")
+  [ -n "$home_tilde" ] || home_tilde=$(collapse_home_tilde "$FM_HOME_RESOLVED")
+
+  model=$(printf '%s' "$snap" | jq \
+    --arg bin "$INVOKED_BIN" \
+    --arg version "$VERSION" \
+    --arg home "$home_tilde" \
+    --argjson preview_limit 10 '
+    def clean1: tostring | gsub("[[:space:]]+"; " ") | gsub("^ | $"; "");
+    def dash: if . == null or . == "" then "-" else (. | clean1) end;
+    def parent_task($id; $tasks): ([ $tasks[] | select(.id == $id) ][0] // null);
+    (.tasks // []) as $tasks
+    | ([ $tasks[] | select(.kind != "secondmate")
+         | {
+             id: .id,
+             kind: (.kind | dash),
+             state: (.current_state.state | dash),
+             repo: ((.backlog.repo // (if (.project // "") != "" then .project else null end)) | dash)
+           } ]) as $workers
+    | ([ (.secondmate_current.records // [])[] as $m
+         | parent_task($m.id; $tasks) as $p
+         | {
+             id: $m.id,
+             kind: "secondmate",
+             state: ($m.current.state | dash),
+             repo: (($p.secondmate_projects // []) | if length > 0 then join(",") else "-" end)
+           } ]) as $mates
+    | ($workers + $mates) as $fleet_all
+    | (($workers | length) + (.secondmate_current.total // ($mates | length))) as $fleet_total
+    | ([ (.backlog.records // [])[] | select(.structured == true) ]) as $structured
+    | ([ $structured[] | select(.state == "in_flight") ]) as $in_flight
+    | ([ $structured[] | select(.state == "queued") ]) as $queued_all
+    | ([ $structured[] | select(.state != "done" and (.hold_reason != null or .hold_kind != null)) ]) as $held
+    | ([ $structured[] | select(.state == "done") ]) as $done
+    | ([ $queued_all[:$preview_limit][]
+         | {
+             id: .id,
+             repo: (.repo | dash),
+             title: ((.title // .id) | clean1)
+           } ]) as $queued_preview
+    | ($fleet_all[:$preview_limit]) as $fleet_preview
+    | ([
+         (if $fleet_total > ($fleet_preview | length) then
+            "Run `firstmate-axi fleet` to see all \($fleet_total) fleet entries"
+          else
+            "Run `firstmate-axi fleet` to inspect live direct reports and secondmates"
+          end),
+         (if ($queued_all | length) > ($queued_preview | length) then
+            "Run `firstmate-axi tasks --state queued` to see all \($queued_all | length) queued tasks"
+          else
+            "Run `firstmate-axi tasks` to list and filter backlog tasks"
+          end),
+         "Run `firstmate-axi task <id>` to inspect full details for a task"
+       ]) as $help
+    | {
+        bin: $bin,
+        description: "Read-only agent CLI for Firstmate live fleet and backlog tasks",
+        version: $version,
+        home: $home,
+        summary: {
+          live_workers: ($workers | length),
+          secondmates: (.secondmate_current.total // ($mates | length)),
+          in_flight: ($in_flight | length),
+          queued: ($queued_all | length),
+          held: ($held | length),
+          done: ($done | length)
+        },
+        fleet: (if ($fleet_preview | length) == 0 then
+                  "0 live workers or secondmates in this home"
+                else $fleet_preview end),
+        queued: (if ($queued_preview | length) == 0 then
+                   "0 queued tasks in this home"
+                 else $queued_preview end),
+        help: $help
+      }
+  ') || emit_error 1 RUNTIME_ERROR "Failed to build home overview" "" "" "Retry \`firstmate-axi home\`"
+
+  printf '%s\n' "$model" | render_toon
+}
+
+cmd_fleet() {
+  local snap model
+  snap=$(run_snapshot --json)
+
+  model=$(printf '%s' "$snap" | jq \
+    --arg kind "$OPT_KIND" \
+    --arg state "$OPT_STATE" \
+    --arg repo "$OPT_REPO" \
+    --arg fields "$OPT_FIELDS" \
+    --argjson limit "$OPT_LIMIT" '
+    def clean1: tostring | gsub("[[:space:]]+"; " ") | gsub("^ | $"; "");
+    def dash: if . == null or . == "" then "-" else (. | clean1) end;
+    def trunc($n):
+      clean1 | if length > $n then (.[:$n] + "...") else . end;
+    def parent_task($id; $tasks): ([ $tasks[] | select(.id == $id) ][0] // null);
+    def project_cols($cols):
+      . as $row
+      | reduce $cols[] as $c ({}; . + {($c): $row[$c]});
+    def carry_flags($include_limit; $new_limit):
+      ([
+         (if $kind != "" then "--kind " + $kind else empty end),
+         (if $state != "" then "--state " + $state else empty end),
+         (if $repo != "" then "--repo " + $repo else empty end),
+         (if $fields != "" then "--fields " + $fields else empty end),
+         (if $include_limit then "--limit " + ($new_limit | tostring) else empty end)
+       ] | join(" "));
+    (["id", "kind", "state", "repo"]
+     + (if $fields == "" then []
+        else ($fields | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(. != "")))
+        end)
+     | reduce .[] as $c ([]; if index($c) == null then . + [$c] else . end)) as $cols
+    | (.tasks // []) as $tasks
+    | ([ $tasks[] | select(.kind != "secondmate")
+         | {
+             id: .id,
+             kind: (.kind | dash),
+             state: (.current_state.state | dash),
+             repo: ((.backlog.repo // (if (.project // "") != "" then .project else null end)) | dash),
+             title: ((.backlog.title // .id) | clean1),
+             harness: (.harness | dash),
+             mode: (.mode | dash),
+             backend: (.backend | dash),
+             endpoint: (.endpoint.status | dash),
+             pr_url: (.pr.url | dash),
+             report_path: (if .paths.report.present then .paths.report.path else "-" end),
+             detail: ((if (.current_state.detail // "") != "" then .current_state.detail
+                       elif (.hints.last_event_text // "") != "" then .hints.last_event_text
+                       else "-" end) | trunc(120)),
+             open_decisions: ((.hints.open_decisions // []) | length),
+             branch: (.branch | dash),
+             remote: (.remote.host | dash),
+             _repos: [(.backlog.repo // empty), (if (.project // "") != "" then .project else empty end)]
+           } ]) as $workers
+    | ([ (.secondmate_current.records // [])[] as $m
+         | parent_task($m.id; $tasks) as $p
+         | {
+             id: $m.id,
+             kind: "secondmate",
+             state: ($m.current.state | dash),
+             repo: (($p.secondmate_projects // []) | if length > 0 then join(",") else "-" end),
+             title: ("secondmate (" + ($m.provenance.selected // "unknown") + ")"),
+             harness: ($p.harness | dash),
+             mode: "secondmate",
+             backend: ($p.backend | dash),
+             endpoint: ($p.endpoint.status | dash),
+             pr_url: "-",
+             report_path: "-",
+             detail: ((if ($m.current.reason // "") != "" then $m.current.reason
+                       elif ($m.counts.active_children // 0) > 0 then "\($m.counts.active_children) active child(ren)"
+                       else "no active child work" end) | trunc(120)),
+             open_decisions: ($m.counts.decisions_open // 0),
+             branch: "-",
+             remote: ($m.host | dash),
+             _repos: ($p.secondmate_projects // [])
+           } ]) as $mates
+    | ($workers + $mates) as $all
+    | (($workers | length) + (.secondmate_current.total // ($mates | length))) as $total
+    | ($kind != "" or $state != "" or $repo != "") as $filtered
+    | ([ $all[]
+         | select($kind == "" or .kind == $kind)
+         | select($state == "" or .state == $state)
+         | select($repo == "" or .repo == $repo or (._repos | index($repo) != null))
+       ]) as $matched
+    | ($matched[:$limit]) as $shown
+    | ([ $matched[] | select(.kind != "secondmate") ] | length) as $matched_workers
+    | ([ $matched[] | select(.kind == "secondmate") ] | length) as $matched_mates
+    | ([ (if $kind != "" then "kind=" + $kind else empty end),
+         (if $state != "" then "state=" + $state else empty end),
+         (if $repo != "" then "repo=" + $repo else empty end) ] | join(", ")) as $filter_desc
+    | (if ($matched | length) == 0 then
+         {
+           count: (if $filtered and $total > 0 then "0 of \($total) total" else 0 end),
+           fleet: (if $filtered then
+                     "0 fleet entries matching \($filter_desc) in this home"
+                   else
+                     "0 live workers or secondmates in this home"
+                   end),
+           help: (if $filtered and $total > 0 then
+                    ["Run `firstmate-axi fleet` to see all \($total) fleet entries"]
+                  else
+                    ["Run `firstmate-axi tasks` to check queued backlog work"]
+                  end)
+         }
+       else
+         {
+           count: (if $filtered and ($shown | length) < ($matched | length) then
+                     "\($shown | length) of \($matched | length) matching (\($total) total)"
+                   elif $filtered then
+                     "\($shown | length) of \($total) total"
+                   elif ($shown | length) < $total then
+                     "\($shown | length) of \($total) total"
+                   else
+                     $total
+                   end),
+           workers: $matched_workers,
+           secondmates: $matched_mates,
+           fleet: ($shown | map(project_cols($cols))),
+           help: ([
+             (if ($shown | length) < ($matched | length) then
+                "Run `firstmate-axi fleet " + carry_flags(true; ($matched | length)) + "` to see all \($matched | length)" + (if $filtered then " matching" else "" end) + " fleet entries"
+              else empty end),
+             (if (.secondmate_current.truncated // 0) > 0 then
+                "Set FM_SNAPSHOT_SECONDMATES=0 to include \(.secondmate_current.truncated) omitted secondmate(s)"
+              else empty end),
+             "Run `firstmate-axi task <id>` to inspect full details for a task",
+             (if $fields == "" then
+                (carry_flags(false; 0) as $cf
+                 | "Run `firstmate-axi fleet" + (if $cf != "" then " " + $cf else "" end) + " --fields harness,backend,endpoint,pr_url` for runtime metadata")
+              else empty end)
+           ])
+         }
+       end)
+  ') || emit_error 1 RUNTIME_ERROR "Failed to build fleet list" "" "" "Retry \`firstmate-axi fleet\`"
+
+  printf '%s\n' "$model" | render_toon
+}
+
+cmd_tasks() {
+  local snap model
+  snap=$(run_snapshot --contribution-input)
+
+  model=$(printf '%s' "$snap" | jq \
+    --arg state "$OPT_STATE" \
+    --arg repo "$OPT_REPO" \
+    --arg fields "$OPT_FIELDS" \
+    --argjson limit "$OPT_LIMIT" '
+    def clean1: tostring | gsub("[[:space:]]+"; " ") | gsub("^ | $"; "");
+    def dash: if . == null or . == "" then "-" else (. | clean1) end;
+    def meta_task($id; $tasks): ([ $tasks[] | select(.id == $id) ][0] // null);
+    def project_cols($cols):
+      . as $row
+      | reduce $cols[] as $c ({}; . + {($c): $row[$c]});
+    def carry_flags($include_limit; $new_limit):
+      ([
+         (if $state != "" then "--state " + $state else empty end),
+         (if $repo != "" then "--repo " + $repo else empty end),
+         (if $fields != "" then "--fields " + $fields else empty end),
+         (if $include_limit then "--limit " + ($new_limit | tostring) else empty end)
+       ] | join(" "));
+    (["id", "state", "repo", "title"]
+     + (if $fields == "" then []
+        else ($fields | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(. != "")))
+        end)
+     | reduce .[] as $c ([]; if index($c) == null then . + [$c] else . end)) as $cols
+    | (.tasks // []) as $meta_tasks
+    | (.backlog.present // false) as $backlog_present
+    | ([ (.backlog.records // [])[] | select(.structured == true)
+         | . as $r
+         | meta_task($r.id; $meta_tasks) as $m
+         | {
+             id: $r.id,
+             state: ($r.state | dash),
+             repo: ($r.repo | dash),
+             title: (($r.title // $r.id) | clean1),
+             kind: (($r.kind // $m.kind) | dash),
+             priority: ($r.priority | dash),
+             blocked_by: (($r.unresolved_blocker_ids // []) | if length > 0 then join(",") else "none" end),
+             hold_kind: ($r.hold_kind | dash),
+             hold_reason: ($r.hold_reason | dash),
+             hold_until: ($r.hold_until | dash),
+             hold_bucket: ($r.hold_bucket | dash),
+             since: ($r.since | dash),
+             pr_url: (($r.pr_url // (if ($m.pr.url // "") != "" then $m.pr.url else null end)) | dash),
+             report_path: ($r.report_path | dash),
+             completion: (if ($r.completion.verb // null) != null then
+                            (($r.completion.verb + (if ($r.completion.date // null) != null then " " + $r.completion.date else "" end)) | clean1)
+                          else "-" end),
+             body_excerpt: ($r.body_excerpt | dash),
+             _is_held: ($r.state != "done" and ($r.hold_reason != null or $r.hold_kind != null))
+           } ]) as $all
+    | ($all | length) as $total
+    | ($state != "" or $repo != "") as $filtered
+    | ([ $all[]
+         | select($state == "" or (if $state == "held" then ._is_held else .state == $state end))
+         | select($repo == "" or .repo == $repo)
+       ]) as $matched
+    | ($matched[:$limit]) as $shown
+    | ([ (if $state != "" then $state else empty end) ] | join("")) as $state_word
+    | (if ($matched | length) == 0 then
+         {
+           count: (if $filtered and $total > 0 then "0 of \($total) total" else 0 end),
+           tasks: (if ($backlog_present | not) then
+                     "0 tasks found (no backlog file at data/backlog.md)"
+                   elif $filtered then
+                     "0" + (if $state_word != "" then " " + $state_word else "" end)
+                     + " tasks" + (if $repo != "" then " matching repo=" + $repo else "" end)
+                     + " in this home"
+                   else
+                     "0 tasks found in this home"
+                   end)
+         }
+         + (if $filtered and $total > 0 then
+              {help: ["Run `firstmate-axi tasks` to see all \($total) tasks"]}
+            else {} end)
+       else
+         {
+           count: (if $filtered and ($shown | length) < ($matched | length) then
+                     "\($shown | length) of \($matched | length) matching (\($total) total)"
+                   elif $filtered then
+                     "\($shown | length) of \($total) total"
+                   elif ($shown | length) < $total then
+                     "\($shown | length) of \($total) total"
+                   else
+                     $total
+                   end),
+           tasks: ($shown | map(project_cols($cols))),
+           help: ([
+             (if ($shown | length) < ($matched | length) then
+                "Run `firstmate-axi tasks " + carry_flags(true; ($matched | length)) + "` to see all \($matched | length)" + (if $filtered then " matching" else "" end) + " tasks"
+              else empty end),
+             "Run `firstmate-axi task <id>` to inspect full details for a task",
+             (if $fields == "" then
+                (carry_flags(false; 0) as $cf
+                 | "Run `firstmate-axi tasks" + (if $cf != "" then " " + $cf else "" end) + " --fields kind,blocked_by,hold_reason` for extra columns")
+              else empty end)
+           ])
+         }
+       end)
+  ') || emit_error 1 RUNTIME_ERROR "Failed to build task list" "" "" "Retry \`firstmate-axi tasks\`"
+
+  printf '%s\n' "$model" | render_toon
+}
+
+cmd_task() {
+  local contrib needs_full_snap=0 snap report_fallback="" model
+  contrib=$(run_snapshot --contribution-input)
+
+  # Use the fast read-only contribution snapshot when the task is purely a
+  # backlog record with no live metadata; fall back to the full fleet snapshot
+  # when live metadata exists or the id is absent from the backlog (e.g. a
+  # secondmate or unrecorded live worker).
+  if printf '%s' "$contrib" | jq -e --arg id "$OPT_TASK_ID" '
+    any(.tasks[]?; .id == $id) or (any(.backlog.records[]?; .structured == true and .id == $id) | not)
+  ' >/dev/null 2>&1; then
+    needs_full_snap=1
+  fi
+
+  if [ "$needs_full_snap" -eq 1 ]; then
+    snap=$(run_snapshot --json)
+  else
+    snap=$contrib
+    if [ -f "$DATA_DIR/$OPT_TASK_ID/report.md" ]; then
+      report_fallback="data/$OPT_TASK_ID/report.md"
+    fi
+  fi
+
+  if ! printf '%s' "$snap" | jq -e --arg id "$OPT_TASK_ID" '
+    any(.backlog.records[]?; .structured == true and .id == $id)
+    or any(.tasks[]?; .id == $id)
+    or any(.secondmate_current.records[]?; .id == $id)
+  ' >/dev/null 2>&1; then
+    emit_error 1 NOT_FOUND \
+      "Task \`$OPT_TASK_ID\` not found in this home" "" "" \
+      "Run \`firstmate-axi tasks\` to list backlog tasks" \
+      "Run \`firstmate-axi fleet\` to list live workers and secondmates"
+  fi
+
+  model=$(printf '%s' "$snap" | jq \
+    --arg id "$OPT_TASK_ID" \
+    --arg report_fallback "$report_fallback" \
+    --argjson full "$OPT_FULL" \
+    --argjson max_chars 800 '
+    def clean1: tostring | gsub("[[:space:]]+"; " ") | gsub("^ | $"; "");
+    def dash: if . == null or . == "" then "-" else (. | clean1) end;
+    ([ (.backlog.records // [])[] | select(.structured == true and .id == $id) ][0] // null) as $b
+    | ([ (.tasks // [])[] | select(.id == $id) ][0] // null) as $t
+    | ([ (.secondmate_current.records // [])[] | select(.id == $id) ][0] // null) as $m
+    | ([ (.scout_reports // [])[] | select(.id == $id) | .path ][0] // null) as $sr
+    | (($b.pr_url // (if ($t.pr.url // "") != "" then $t.pr.url else null end)) // "none") as $pr
+    | (($b.report_path
+        // (if ($t.paths.report.present // false) then "data/\($id)/report.md" else null end)
+        // (if $sr != null then "data/\($id)/report.md" else null end)
+        // (if $report_fallback != "" then $report_fallback else null end)) // "none") as $report
+    | ([ ($b.links // [])[] | select(. != $pr) ]) as $extra_links
+    | (if ($b.body_lines // [] | length) > 0 then
+         ($b.body_lines | join("\n"))
+       elif ($t.current_state.detail // "") != "" then
+         $t.current_state.detail
+       elif ($m.current.reason // "") != "" then
+         $m.current.reason
+       else "" end) as $raw_detail
+    | ($raw_detail | length) as $detail_len
+    | ($full == 0 and $detail_len > $max_chars) as $truncated
+    | (if $truncated then
+         ($raw_detail[:$max_chars] + "\n... (truncated, \($detail_len) chars total)")
+       else
+         $raw_detail
+       end) as $detail_text
+    | (if $b != null and ($b.hold_reason != null or $b.hold_kind != null) then
+         (if ($b.hold_kind != null and $b.hold_reason != null) then
+            "\($b.hold_kind): \($b.hold_reason)"
+          else
+            ($b.hold_reason // $b.hold_kind)
+          end) | clean1
+       else "none" end) as $hold_text
+    | (if ($t.hints.open_decisions // [] | length) > 0 then
+         ([ $t.hints.open_decisions[] | "\(.key) (\(.verb)): \(.summary)" ] | join("; "))
+       elif ($m.decisions_open // [] | length) > 0 then
+         ([ $m.decisions_open[] | "\(.key) (\(.verb)): \(.summary)" ] | join("; "))
+       else null end) as $open_decisions
+    | (if $b != null then $b.state
+       elif $m != null then $m.current.state
+       elif $t != null then ($t.current_state.state // "unknown")
+       else "unknown" end) as $state
+    | (if $b != null and ($b.title // "") != "" then ($b.title | clean1)
+       elif $m != null then ("secondmate: " + $m.id)
+       else $id end) as $title
+    | (if $b != null and ($b.repo // "") != "" then ($b.repo | clean1)
+       elif $m != null then (($t.secondmate_projects // []) | if length > 0 then join(",") else "-" end)
+       elif $t != null and ($t.project // "") != "" then ($t.project | clean1)
+       else "-" end) as $repo
+    | (if $b != null and ($b.kind // "") != "" then ($b.kind | clean1)
+       elif $m != null then "secondmate"
+       elif $t != null and ($t.kind // "") != "" then ($t.kind | clean1)
+       else "-" end) as $kind
+    | (if $b != null then
+         (($b.unresolved_blocker_ids // []) | if length > 0 then join(",") else "none" end)
+       else "none" end) as $blocked_by
+    | {
+        task: (
+          {
+            id: $id,
+            title: $title,
+            state: $state,
+            repo: $repo,
+            kind: $kind
+          }
+          + (if $b != null and $t != null and ($t.current_state.state // "") != "" then
+               {live_state: $t.current_state.state}
+             else {} end)
+          + (if ($t.harness // "") != "" then {harness: $t.harness} else {} end)
+          + (if ($t.backend // "") != "" then {backend: $t.backend} else {} end)
+          + (if ($b.priority // null) != null then {priority: $b.priority} else {} end)
+          + (if ($b.since // null) != null then {since: $b.since} else {} end)
+          + (if ($b.completion.verb // null) != null then
+               {completion: (($b.completion.verb + (if ($b.completion.date // null) != null then " " + $b.completion.date else "" end)) | clean1)}
+             else {} end)
+          + {
+              blocked_by: $blocked_by
+            }
+          + (if ($b.blocked_reason // null) != null then {blocked_reason: ($b.blocked_reason | clean1)} else {} end)
+          + {
+              hold: $hold_text
+            }
+          + (if ($b.hold_until // null) != null then {hold_until: $b.hold_until} else {} end)
+          + (if ($b.hold_bucket // null) != null then {hold_bucket: $b.hold_bucket} else {} end)
+          + (if $open_decisions != null then {open_decisions: $open_decisions} else {} end)
+          + {
+              pr: $pr,
+              report: $report
+            }
+          + (if ($extra_links | length) > 0 then {links: ($extra_links | join(", "))} else {} end)
+          + (if $detail_text != "" then {detail: $detail_text} else {} end)
+        )
+      }
+    + (if $truncated then
+         {help: ["Run `firstmate-axi task \($id) --full` to see complete detail"]}
+       else {} end)
+  ') || emit_error 1 RUNTIME_ERROR "Failed to render task detail" "" "" "Retry \`firstmate-axi task $OPT_TASK_ID\`"
+
+  printf '%s\n' "$model" | render_toon
+}
+
+case "$CMD" in
+  home)  cmd_home ;;
+  fleet) cmd_fleet ;;
+  tasks) cmd_tasks ;;
+  task)  cmd_task ;;
+esac
